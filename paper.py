@@ -3,18 +3,18 @@
 Polymarket BTC 5-minute Paper Trader — Clean Strategy
 ═══════════════════════════════════════════════════════
 Strategy (simple, precise):
-  1. Observe first 30 seconds — gather market data, do nothing.
-  2. After 30s: look at UP and DOWN prices. Bet $5 on the favourite ONLY
+  1. Observe first 10 seconds — gather market data, let odds stabilize.
+  2. After 10s: look at UP and DOWN prices. Bet $5 on the favourite ONLY
      if its price is between 0.51 and 0.60 (51%–60% implied probability).
      This avoids chasing already-extreme odds.
-  3. Hedge-1 trigger: if the market FLIPS and the opposite side hits ≥ 0.65,
-     place a profit-lock hedge (equalize outcomes on both sides) to cap losses.
-  4. Hedge-2 trigger: if the market flips BACK and the ORIGINAL side now hits
-     ≥ 0.90, place a second hedge to cover the exposure created by Hedge-1.
+  3. Trade 2 (recovery hedge): if the market FLIPS and opposite side reaches
+     88-90%, place a recovery bet sized to cover Trade 1 loss + fees + $1 profit.
+  4. Trade 3 (re-hedge): if market reverses AGAIN, place a third trade to
+     cover Trade 2 exposure dynamically.
   5. Settle at window close: winning side pays $1/share, losing side = $0.
 
 Fee model: 0.5% per side (matching Polymarket CLOB).
-No momentum signals. No Kelly sizing. No complex optimisers.
+Risk controls: max exposure, consecutive loss limit, stop-loss percentage.
 Just the market price, one clear bet, up to two conditional hedges.
 
 Setup:
@@ -58,11 +58,17 @@ except Exception:
 # ─────────────────────────────────────────────────────────────────────────────
 
 WINDOW_SECONDS      = 300
-OBSERVE_SECONDS     = 30            # watch for 30 seconds before doing anything
+OBSERVE_SECONDS     = 10            # watch for 10 seconds before doing anything
 BET_SIZE            = float(os.getenv("BET_SIZE", "5.00"))          # flat $5 per bet
 MIN_FAVOURITE_PROB  = float(os.getenv("MIN_FAVOURITE_PROB", "0.51")) # >=51% to bet
 MAX_FAVOURITE_PROB  = float(os.getenv("MAX_FAVOURITE_PROB", "0.60")) # <=60% to bet (avoid chasing extreme odds)
-HEDGE_LOSER_THRESH  = float(os.getenv("HEDGE_LOSER_THRESH", "0.65")) # hedge when opp token >= 0.65
+HEDGE_TRIGGER_MIN   = float(os.getenv("HEDGE_TRIGGER_MIN", "0.88"))  # hedge when opp token >= 88%
+HEDGE_TRIGGER_MAX   = float(os.getenv("HEDGE_TRIGGER_MAX", "0.92"))  # don't hedge above 92% (too expensive)
+DESIRED_NET_PROFIT  = float(os.getenv("DESIRED_NET_PROFIT", "1.00"))  # target $1 net profit from hedge
+MAX_TOTAL_EXPOSURE  = float(os.getenv("MAX_TOTAL_EXPOSURE", "200.00"))# max total $ committed per window
+MAX_HEDGE_COUNT     = int(os.getenv("MAX_HEDGE_COUNT", "2"))          # max 2 hedges (Trade 2 + Trade 3)
+MAX_SESSION_LOSSES  = int(os.getenv("MAX_SESSION_LOSSES", "5"))       # stop trading after N consecutive losses
+STOP_LOSS_PCT       = float(os.getenv("STOP_LOSS_PCT", "0.10"))       # stop trading if equity drops >10%
 STARTING_CASH       = float(os.getenv("PAPER_STARTING_CASH", "500"))
 SETTLE_DELAY_SECONDS= int(os.getenv("SETTLE_DELAY_SECONDS", "3"))
 FEE_RATE            = float(os.getenv("FEE_RATE", "0.005"))         # 0.5% per side
@@ -179,6 +185,8 @@ window_main_side     = ""      # which side was the main bet on?
 session_trades = 0
 session_wins   = 0
 session_losses = 0
+consecutive_losses = 0
+session_stopped = False
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -862,7 +870,7 @@ def execute_buy(
 
 
 def settle_window(slug: str, ptb: float) -> None:
-    global cash, realized_pnl, session_trades, session_wins, session_losses
+    global cash, realized_pnl, session_trades, session_wins, session_losses, consecutive_losses
 
     time.sleep(SETTLE_DELAY_SECONDS)
     close_btc = btc_price() or latest_btc_price
@@ -902,8 +910,10 @@ def settle_window(slug: str, ptb: float) -> None:
             session_trades += 1
             if total_pnl >= 0:
                 session_wins += 1
+                consecutive_losses = 0
             else:
                 session_losses += 1
+                consecutive_losses += 1
 
         cash         = round(cash + total_payout, 4)
         realized_pnl = round(realized_pnl + total_pnl, 4)
@@ -942,71 +952,117 @@ def settle_window(slug: str, ptb: float) -> None:
 # STRATEGY ENGINE
 # ─────────────────────────────────────────────────────────────────────────────
 
-def calc_breakeven_stake(total_at_risk: float, hedge_price: float) -> float:
+def calc_recovery_hedge(
+    loss_to_cover: float,
+    desired_profit: float,
+    hedge_price: float,
+    fee_rate: float = FEE_RATE,
+) -> Dict[str, float]:
     """
-    Calculate the stake needed on a hedge so that if that hedge wins,
-    we at least break even on total_at_risk already committed.
+    Calculate the recovery hedge trade size.
 
-    Formula derivation:
-      shares = stake / hedge_price
-      payout = shares * (1 - FEE_RATE)
-      payout - stake - stake*FEE_RATE = total_at_risk   # break-even (incl. buy fee)
-      stake * ((1 - FEE_RATE) / hedge_price - (1 + FEE_RATE)) = total_at_risk
-      stake = total_at_risk / ((1 - FEE_RATE) / hedge_price - (1 + FEE_RATE))
+    Goal: if the hedge side wins, net profit = desired_profit after covering
+    the loss from Trade 1 (or accumulated losses) plus fees.
+
+    Formula:
+      profit_per_share = (1.0 - fee_rate) - hedge_price   (net payout minus cost)
+      Wait — each share costs hedge_price. If it wins, payout = $1.
+      Net per share = (1 - fee_rate) - hedge_price*(1 + fee_rate)
+                    = settlement_payout_per_share - cost_per_share_incl_buy_fee
+
+      target = loss_to_cover + desired_profit
+      required_shares = target / net_per_share
+      stake = required_shares * hedge_price
+      total_cost = stake * (1 + fee_rate)
+
+    Returns dict with shares, stake, total_cost, profit_if_wins, etc.
     """
-    denom = (1.0 - FEE_RATE) / max(0.0001, hedge_price) - (1.0 + FEE_RATE)
-    if denom <= 0:
-        return 0.0   # impossible at this price; caller must handle
-    stake = total_at_risk / denom
-    return math.ceil(stake * 100) / 100.0   # round up to nearest cent
+    if hedge_price <= 0 or hedge_price >= 1.0:
+        return {"viable": False, "reason": "invalid price"}
+
+    net_per_share = (1.0 - fee_rate) - hedge_price * (1.0 + fee_rate)
+    if net_per_share <= 0:
+        return {"viable": False, "reason": f"no profit margin at {hedge_price:.4f}"}
+
+    target = loss_to_cover + desired_profit
+    required_shares = target / net_per_share
+    stake = required_shares * hedge_price
+    buy_fee = stake * fee_rate
+    total_cost = stake + buy_fee
+
+    # If hedge wins
+    payout = required_shares * (1.0 - fee_rate)
+    profit_if_wins = payout - total_cost
+
+    return {
+        "viable": True,
+        "shares": round(required_shares, 4),
+        "stake": math.ceil(stake * 100) / 100.0,
+        "buy_fee": round(buy_fee, 4),
+        "total_cost": round(total_cost, 2),
+        "profit_if_wins": round(profit_if_wins, 4),
+        "net_per_share": round(net_per_share, 6),
+        "loss_to_cover": round(loss_to_cover, 4),
+        "target_profit": round(target, 4),
+    }
 
 
-def calc_profit_lock_stake(main_stake: float, main_price: float, hedge_price: float) -> float:
-    """
-    Calculate hedge stake that equalizes P&L on both outcomes (profit-lock).
+def _total_window_exposure(slug: str) -> float:
+    """Sum of (stake + fee_paid) for all open bets in this window."""
+    with state_lock:
+        return sum(b.stake + b.fee_paid for b in open_bets if b.window_slug == slug and not b.closed)
 
-    Equal-outcomes formula:
-      main_shares * (1-fee) - total_cost = hedge_shares * (1-fee) - total_cost
-      => main_stake / main_price = hedge_stake / hedge_price
-      => hedge_stake = main_stake * hedge_price / main_price
 
-    This locks in the same P&L regardless of outcome, minimizing max loss.
-    At reasonable hedge prices (0.60-0.75), the locked loss is small
-    compared to the catastrophic loss from full-breakeven hedging at 0.90.
-    """
-    if main_price <= 0 or hedge_price <= 0:
-        return 0.0
-    stake = main_stake * hedge_price / main_price
-    return math.ceil(stake * 100) / 100.0
+def _window_bets_by_kind(slug: str) -> Dict[str, List[Any]]:
+    """Get open bets for a window grouped by kind."""
+    with state_lock:
+        result: Dict[str, List[Any]] = {"main": [], "hedge": [], "hedge2": []}
+        for b in open_bets:
+            if b.window_slug == slug and not b.closed and b.kind in result:
+                result[b.kind].append(b)
+        return result
 
 
 def strategy_tick() -> None:
     """
-    Called every ~2 seconds after the observe phase.
+    Called every ~2 seconds. Implements the probability-hedging system:
 
-    Phase 1 (60s elapsed, no bet yet):
-      Look at UP and DOWN buy prices.
-      Favourite = higher priced side (higher price = higher implied probability).
-      Bet $5 ONLY if favourite price is between MIN_FAVOURITE_PROB (0.51)
-      and MAX_FAVOURITE_PROB (0.60). Outside that band we sit out.
+    STEP 1-2: Wait for round, observe 10 seconds.
+    STEP 3 (Trade 1): Bet $5 on favourite if 51%-60% probability.
+    STEP 4: Monitor for extreme reversal (opposite side reaches 88-90%).
+    STEP 5 (Trade 2): Recovery hedge — sized to cover Trade 1 loss + fees + $1 profit.
+    STEP 6: Monitor for second reversal.
+    STEP 7 (Trade 3): Re-hedge — sized dynamically to cover Trade 2 exposure.
 
-    Phase 2 (main bet placed, hedge-1 not yet placed):
-      Hedge-1 trigger: opposite side flipped to favourite AND
-      opposite side price >= HEDGE_LOSER_THRESH (0.65).
-      Stake = profit-lock calculated to equalize outcomes on both sides,
-      capping the max loss instead of risking a huge breakeven stake.
-
-    Phase 3 (hedge-1 placed, hedge-2 not yet placed):
-      Hedge-2 trigger: market flips BACK — the ORIGINAL side (where
-      the main bet sits) now hits >= HEDGE_LOSER_THRESH (0.90) again.
-      At this point hedge-1 is losing. We need to cover the exposure
-      created: if original side wins we collect main payout but lose
-      hedge-1; net loss = hedge-1 stake minus main payout.
-      Stake-2 is calculated to recover that net exposure by betting
-      the same side as hedge-1 (opposite to main) again — now cheap
-      because the main side is running hot.
+    Risk controls: max exposure, max hedge count, stop-loss, consecutive loss limit.
     """
     global window_main_placed, window_hedge_placed, window_hedge2_placed, window_main_side
+    global session_stopped
+
+    # ── Risk gate: stop trading if session-level limits hit ────────────────
+    if session_stopped:
+        return
+
+    with state_lock:
+        eq = equity()
+        if STOP_LOSS_PCT > 0 and eq < STARTING_CASH * (1 - STOP_LOSS_PCT):
+            if not session_stopped:
+                session_stopped = True
+                activity(
+                    f"STOP-LOSS: equity ${eq:.2f} < ${STARTING_CASH*(1-STOP_LOSS_PCT):.2f} "
+                    f"({STOP_LOSS_PCT*100:.0f}% drawdown). Trading halted.", "warn"
+                )
+                tg_send(f"<b>STOP-LOSS TRIGGERED</b>\nEquity ${eq:.2f} — trading halted.")
+            return
+
+        if consecutive_losses >= MAX_SESSION_LOSSES:
+            if not session_stopped:
+                session_stopped = True
+                activity(
+                    f"LOSS LIMIT: {consecutive_losses} consecutive losses. Trading halted.", "warn"
+                )
+                tg_send(f"<b>LOSS LIMIT TRIGGERED</b>\n{consecutive_losses} consecutive losses — trading halted.")
+            return
 
     with state_lock:
         win     = current_window
@@ -1037,7 +1093,7 @@ def strategy_tick() -> None:
     if up_price <= 0 or down_price <= 0:
         return
 
-    # ── Phase 1: Place main bet ──────────────────────────────────────────────
+    # ── STEP 3: Trade 1 — Place main bet ─────────────────────────────────────
     if not main_p:
         fav_side, fav_price, _ = favourite_side(up_q, down_q)
 
@@ -1046,11 +1102,12 @@ def strategy_tick() -> None:
         if in_range:
             quote  = up_q   if fav_side == "up" else down_q
             tok    = up_tok if fav_side == "up" else dn_tok
+            shares = BET_SIZE / fav_price
             reason = (
-                f"Observe done ({elapsed:.0f}s). "
-                f"Favourite: {fav_side.upper()} @ {fav_price:.4f} "
-                f"({fav_price*100:.1f}% implied). "
-                f"In range {MIN_FAVOURITE_PROB*100:.0f}%-{MAX_FAVOURITE_PROB*100:.0f}%."
+                f"TRADE 1: {fav_side.upper()} @ {fav_price:.4f} ({fav_price*100:.1f}%). "
+                f"${BET_SIZE:.2f} buys {shares:.2f} shares. "
+                f"If wins: payout ${shares:.2f} → profit ${shares - BET_SIZE:.2f}. "
+                f"If loses: -${BET_SIZE:.2f}."
             )
             bet = execute_buy(fav_side, BET_SIZE, quote, tok, slug, label, "main", reason)
             if bet:
@@ -1063,11 +1120,10 @@ def strategy_tick() -> None:
             else:
                 reason_skip = (
                     f"favourite too strong ({fav_price*100:.1f}% > {MAX_FAVOURITE_PROB*100:.0f}%) "
-                    f"— hedge would cost too much"
+                    f"— recovery hedge would be too expensive"
                 )
             activity(
-                f"Observe done. Sitting out: {reason_skip}. "
-                f"UP {up_price:.3f} / DN {down_price:.3f}",
+                f"SITTING OUT: {reason_skip}. UP {up_price:.3f} / DN {down_price:.3f}",
                 "warn"
             )
             with state_lock:
@@ -1075,56 +1131,66 @@ def strategy_tick() -> None:
                 window_main_side   = ""
         return
 
-    # ── Phase 2: Hedge-1 trigger ─────────────────────────────────────────────
+    # ── STEP 4-5: Trade 2 — Recovery hedge at 88-90% ─────────────────────────
     if main_s and not hedge_p:
-        with state_lock:
-            main_bets = [b for b in open_bets if b.window_slug == slug and b.kind == "main" and not b.closed]
-
-        if not main_bets:
+        bets = _window_bets_by_kind(slug)
+        if not bets["main"]:
             return
 
-        main_bet = main_bets[0]
+        main_bet = bets["main"][0]
         opp_side  = "down" if main_s == "up" else "up"
         opp_price = down_price if main_s == "up" else up_price
         our_price = up_price   if main_s == "up" else down_price
 
-        market_flipped         = opp_price > our_price
-        loser_nearly_worthless = opp_price >= HEDGE_LOSER_THRESH
+        # TRIGGER: opposite side has reached extreme probability (88-90%)
+        in_hedge_zone = HEDGE_TRIGGER_MIN <= opp_price <= HEDGE_TRIGGER_MAX
 
-        if market_flipped and loser_nearly_worthless:
+        if opp_price > our_price and in_hedge_zone:
             opp_q   = down_q if main_s == "up" else up_q
             opp_tok = dn_tok if main_s == "up" else up_tok
             hedge_price = opp_q.buy or opp_q.mid
             if hedge_price <= 0:
                 return
 
-            # Profit-lock hedge: equalize P&L on both outcomes to minimize max loss
-            hedge_stake = calc_profit_lock_stake(main_bet.stake, main_bet.price, hedge_price)
-            if hedge_stake <= 0:
-                hedge_stake = main_bet.stake
-                activity(
-                    f"HEDGE-1: profit-lock calc failed at price {hedge_price:.4f} — "
-                    f"using fallback stake ${hedge_stake:.2f}", "warn"
-                )
-
-            be = breakeven_analysis(
-                main_stake=main_bet.stake, main_price=main_bet.price, main_side=main_s,
-                hedge_stake=hedge_stake, hedge_price=hedge_price,
+            # Calculate recovery hedge: cover Trade 1 loss + fees + desired profit
+            loss_if_trade1_loses = main_bet.stake + main_bet.fee_paid
+            calc = calc_recovery_hedge(
+                loss_to_cover=loss_if_trade1_loses,
+                desired_profit=DESIRED_NET_PROFIT,
+                hedge_price=hedge_price,
             )
+
+            if not calc.get("viable"):
+                activity(
+                    f"TRADE 2: recovery calc not viable at {hedge_price:.4f} — "
+                    f"{calc.get('reason', 'unknown')}", "warn"
+                )
+                return
+
+            hedge_stake = calc["stake"]
+
+            # Check exposure limits
+            current_exposure = _total_window_exposure(slug)
+            if current_exposure + hedge_stake * (1 + FEE_RATE) > MAX_TOTAL_EXPOSURE:
+                activity(
+                    f"TRADE 2: would exceed max exposure (${current_exposure:.2f} + "
+                    f"${hedge_stake:.2f} > ${MAX_TOTAL_EXPOSURE:.2f}) — skipping", "warn"
+                )
+                return
 
             reason = (
-                f"HEDGE-1 TRIGGER (profit-lock): {opp_side.upper()} now {opp_price:.4f} "
-                f"(ours {main_s.upper()} @ {our_price:.4f}). "
-                f"Opp >= {HEDGE_LOSER_THRESH:.0%}. "
-                f"Stake ${hedge_stake:.2f} (lock vs main ${main_bet.stake:.2f} @ {main_bet.price:.4f}). "
-                f"if_UP=${be['pnl_if_up_wins']:+.2f} if_DN=${be['pnl_if_down_wins']:+.2f} "
-                f"({'LOCKED' if be['breakeven'] else 'capped loss'})"
+                f"TRADE 2 (recovery hedge): {opp_side.upper()} @ {hedge_price:.4f} ({opp_price*100:.1f}%). "
+                f"Trade 1 loss=${loss_if_trade1_loses:.2f}. "
+                f"Hedge: {calc['shares']:.2f} shares × ${hedge_price:.4f} = ${hedge_stake:.2f}. "
+                f"Net/share=${calc['net_per_share']:.4f}. "
+                f"If hedge wins: +${calc['profit_if_wins']:.2f}. "
+                f"Target: cover ${loss_if_trade1_loses:.2f} + ${DESIRED_NET_PROFIT:.2f} profit."
             )
             activity(
-                f"HEDGE-1 SIGNAL (profit-lock): {opp_side.upper()} @ {hedge_price:.4f} | "
-                f"stake=${hedge_stake:.2f} | "
-                f"if_UP=${be['pnl_if_up_wins']:+.2f} if_DN=${be['pnl_if_down_wins']:+.2f} "
-                f"| {'LOCKED' if be['breakeven'] else 'capped'}"
+                f"TRADE 2 SIGNAL: {opp_side.upper()} @ {hedge_price:.4f} | "
+                f"${hedge_stake:.2f} ({calc['shares']:.1f} shares) | "
+                f"net/sh ${calc['net_per_share']:.4f} | "
+                f"if wins: +${calc['profit_if_wins']:.2f}"
             )
 
             bet = execute_buy(opp_side, hedge_stake, opp_q, opp_tok, slug, label, "hedge", reason)
@@ -1133,110 +1199,102 @@ def strategy_tick() -> None:
                     window_hedge_placed = True
         return
 
-    # ── Phase 3: Hedge-2 trigger ─────────────────────────────────────────────
-    # Hedge-2 can ONLY trigger if Hedge-1 has already been placed.
-    # It triggers when the market flips BACK (original/main side is now dominant ≥ 0.90).
-    # This means hedge-1 is now losing, and we need to cover that exposure.
-    # Hedge-2 goes on the SAME side as hedge-1 (opposite to main) — now cheap.
-    # We only place hedge-2 if it produces a profitable or breakeven outcome on both sides.
+    # ── STEP 6-7: Trade 3 — Re-hedge on second reversal ──────────────────────
+    # Trade 3 ONLY allowed if Trade 2 exists. Triggers when sentiment reverses again.
     if main_s and hedge_p and not hedge2_p:
-        with state_lock:
-            main_bets  = [b for b in open_bets if b.window_slug == slug and b.kind == "main"  and not b.closed]
-            hedge_bets = [b for b in open_bets if b.window_slug == slug and b.kind == "hedge" and not b.closed]
-
-        if not main_bets or not hedge_bets:
+        bets = _window_bets_by_kind(slug)
+        if not bets["main"] or not bets["hedge"]:
             return
 
-        main_bet  = main_bets[0]
-        hedge_bet = hedge_bets[0]
+        main_bet  = bets["main"][0]
+        hedge_bet = bets["hedge"][0]
 
-        # Hedge-2 triggers only when market has FLIPPED BACK: original main side ≥ threshold
-        # (meaning hedge-1 side is now cheap — good time to buy more of it)
-        our_price = up_price   if main_s == "up" else down_price  # original / main side price
-        opp_price = down_price if main_s == "up" else up_price    # hedge-1 side price
+        # Triggers when ORIGINAL side rises back to extreme (our side >= 88%)
+        our_price = up_price   if main_s == "up" else down_price
+        opp_price = down_price if main_s == "up" else up_price
 
-        original_side_dominant = our_price >= HEDGE_LOSER_THRESH  # market flipped back
+        in_reversal_zone = our_price >= HEDGE_TRIGGER_MIN
 
-        if not original_side_dominant:
-            return  # Not yet time for hedge-2
+        if not in_reversal_zone:
+            return
 
-        # Guard: hedge-1 side must still be cheap (< 0.20) to make hedge-2 worthwhile
-        if opp_price >= 0.25:
+        # Calculate total exposure from Trade 2 if it loses
+        # Trade 2 loses all its stake if original side wins
+        loss_from_trade2 = hedge_bet.stake + hedge_bet.fee_paid
+
+        # But Trade 1 wins: payout covers some
+        main_shares = main_bet.stake / max(0.0001, main_bet.price)
+        main_payout = main_shares * (1.0 - FEE_RATE)
+        total_cost_so_far = (main_bet.stake + main_bet.fee_paid +
+                             hedge_bet.stake + hedge_bet.fee_paid)
+        net_if_main_wins = main_payout - total_cost_so_far
+
+        # If main wins and net is already positive, no Trade 3 needed
+        if net_if_main_wins >= 0:
             activity(
-                f"HEDGE-2: hedge-1 side ({hedge_bet.side.upper()}) price {opp_price:.4f} "
-                f"is not cheap enough for hedge-2 — skipping", "warn"
+                f"TRADE 3: not needed — net if main wins = ${net_if_main_wins:+.2f}", "info"
             )
+            with state_lock:
+                window_hedge2_placed = True
             return
 
-        h2_side   = "down" if main_s == "up" else "up"  # same side as hedge-1
-        h2_q      = down_q if main_s == "up" else up_q
-        h2_tok    = dn_tok if main_s == "up" else up_tok
-        h2_price  = h2_q.buy or h2_q.mid
+        # Need to cover the negative net_if_main_wins on the opposite side
+        h2_side  = "down" if main_s == "up" else "up"
+        h2_q     = down_q if main_s == "up" else up_q
+        h2_tok   = dn_tok if main_s == "up" else up_tok
+        h2_price = h2_q.buy or h2_q.mid
         if h2_price <= 0:
             return
 
-        # Calculate net exposure if main wins (most dangerous scenario after hedge-1):
-        #   We collect: main_payout (after settlement fee)
-        #   We lose:    hedge1_stake + all buy fees
-        #   Net before hedge-2 = main_payout - total_spent
-        main_shares   = main_bet.stake / max(0.0001, main_bet.price)
-        main_payout   = main_shares * (1.0 - FEE_RATE)
-        total_spent   = main_bet.stake + main_bet.fee_paid + hedge_bet.stake + hedge_bet.fee_paid
-        net_if_main_wins_no_h2 = main_payout - total_spent
+        # Trade 3 covers the net loss + desired profit
+        loss_to_cover = abs(net_if_main_wins)
+        calc = calc_recovery_hedge(
+            loss_to_cover=loss_to_cover,
+            desired_profit=DESIRED_NET_PROFIT,
+            hedge_price=h2_price,
+        )
 
-        if net_if_main_wins_no_h2 >= 0:
-            # Already profitable if main wins — no hedge-2 needed
+        if not calc.get("viable"):
             activity(
-                f"HEDGE-2: not needed — already profitable if main wins "
-                f"(net=${net_if_main_wins_no_h2:+.2f})", "info"
-            )
-            with state_lock:
-                window_hedge2_placed = True  # mark as handled so we don't re-enter
-            return
-
-        exposure = abs(net_if_main_wins_no_h2)
-        h2_stake = calc_breakeven_stake(exposure, h2_price)
-        if h2_stake <= 0:
-            activity(
-                f"HEDGE-2: breakeven impossible at price {h2_price:.4f} — skipping", "warn"
+                f"TRADE 3: recovery calc not viable at {h2_price:.4f} — "
+                f"{calc.get('reason', 'unknown')}", "warn"
             )
             return
 
-        # Verify hedge-2 produces a PROFITABLE outcome on BOTH sides before placing
+        h2_stake = calc["stake"]
+
+        # Check exposure limits
+        current_exposure = _total_window_exposure(slug)
+        if current_exposure + h2_stake * (1 + FEE_RATE) > MAX_TOTAL_EXPOSURE:
+            activity(
+                f"TRADE 3: would exceed max exposure — skipping", "warn"
+            )
+            return
+
+        # Verify outcome
         be = breakeven_analysis(
             main_stake=main_bet.stake, main_price=main_bet.price, main_side=main_s,
             hedge_stake=hedge_bet.stake, hedge_price=hedge_bet.price,
             hedge2_stake=h2_stake, hedge2_price=h2_price, hedge2_side=h2_side,
         )
 
-        # Safety check: refuse to place if it creates a net loss on either side
-        if be['pnl_if_up_wins'] < -0.10 or be['pnl_if_down_wins'] < -0.10:
-            activity(
-                f"HEDGE-2: would NOT improve outcome — "
-                f"if_UP=${be['pnl_if_up_wins']:+.2f} if_DN=${be['pnl_if_down_wins']:+.2f} "
-                f"— refusing to add to a losing position", "warn"
-            )
-            return
-
         reason = (
-            f"HEDGE-2 TRIGGER: {main_s.upper()} flipped back to {our_price:.4f} (>={HEDGE_LOSER_THRESH}). "
-            f"Hedge-1 ({hedge_bet.side.upper()} ${hedge_bet.stake:.2f}) at risk. "
-            f"Hedge-2 ${h2_stake:.2f} on {h2_side.upper()} @ {h2_price:.4f}. "
+            f"TRADE 3 (re-hedge): {main_s.upper()} reversed back to {our_price:.4f}. "
+            f"Net if main wins (no T3) = ${net_if_main_wins:+.2f}. "
+            f"T3: {h2_side.upper()} {calc['shares']:.2f} sh @ {h2_price:.4f} = ${h2_stake:.2f}. "
             f"if_UP=${be['pnl_if_up_wins']:+.2f} if_DN=${be['pnl_if_down_wins']:+.2f} "
-            f"total_cost=${be['total_cost']:.2f} "
-            f"({'PROFITABLE' if be['breakeven'] else 'best effort'})"
+            f"total=${be['total_cost']:.2f}"
         )
         activity(
-            f"HEDGE-2 SIGNAL: {h2_side.upper()} @ {h2_price:.4f} | "
-            f"stake=${h2_stake:.2f} | "
-            f"if_UP=${be['pnl_if_up_wins']:+.2f} if_DN=${be['pnl_if_down_wins']:+.2f} "
-            f"| {'PROFITABLE' if be['breakeven'] else 'best-effort'}"
+            f"TRADE 3 SIGNAL: {h2_side.upper()} @ {h2_price:.4f} | "
+            f"${h2_stake:.2f} ({calc['shares']:.1f} shares) | "
+            f"if_UP=${be['pnl_if_up_wins']:+.2f} if_DN=${be['pnl_if_down_wins']:+.2f}"
         )
         tg_send(
-            f"<b>Hedge-2 Signal</b> [{label}]\n"
-            f"{main_s.upper()} flipped back to {our_price:.4f} (>= {HEDGE_LOSER_THRESH})\n"
-            f"Hedge-2: {h2_side.upper()} ${h2_stake:.2f} @ {h2_price:.4f}\n"
-            f"if UP wins: ${be['pnl_if_up_wins']:+.2f} | if DN wins: ${be['pnl_if_down_wins']:+.2f}\n"
+            f"<b>Trade 3 (Re-Hedge)</b> [{label}]\n"
+            f"{main_s.upper()} reversed to {our_price:.4f}\n"
+            f"T3: {h2_side.upper()} ${h2_stake:.2f} @ {h2_price:.4f}\n"
+            f"if UP: ${be['pnl_if_up_wins']:+.2f} | if DN: ${be['pnl_if_down_wins']:+.2f}\n"
             f"Total committed: ${be['total_cost']:.2f}"
         )
 
@@ -1257,14 +1315,16 @@ def trading_loop() -> None:
     activity(
         f"Paper Trader online | Cash ${STARTING_CASH:.0f} | "
         f"Bet ${BET_SIZE:.0f} | Entry {MIN_FAVOURITE_PROB*100:.0f}%-{MAX_FAVOURITE_PROB*100:.0f}% | "
-        f"Observe {OBSERVE_SECONDS}s | Hedge threshold {HEDGE_LOSER_THRESH*100:.0f}% | "
-        f"Fee {FEE_RATE*100:.1f}% | Hedge-1+Hedge-2 enabled"
+        f"Observe {OBSERVE_SECONDS}s | Hedge trigger {HEDGE_TRIGGER_MIN*100:.0f}%-{HEDGE_TRIGGER_MAX*100:.0f}% | "
+        f"Fee {FEE_RATE*100:.1f}% | Max exposure ${MAX_TOTAL_EXPOSURE:.0f} | "
+        f"Recovery target +${DESIRED_NET_PROFIT:.2f}"
     )
     tg_send(
         f"<b>Paper Trader Online</b>\n"
         f"Cash: ${STARTING_CASH:.0f} | Bet: ${BET_SIZE:.0f}\n"
         f"Strategy: observe {OBSERVE_SECONDS}s → bet favourite if {MIN_FAVOURITE_PROB*100:.0f}%–{MAX_FAVOURITE_PROB*100:.0f}%\n"
-        f"Profit-lock hedge if market flips + opp >{HEDGE_LOSER_THRESH*100:.0f}%"
+        f"Recovery hedge if opp {HEDGE_TRIGGER_MIN*100:.0f}%–{HEDGE_TRIGGER_MAX*100:.0f}% | "
+        f"Target +${DESIRED_NET_PROFIT:.2f} | Max exposure ${MAX_TOTAL_EXPOSURE:.0f}"
     )
 
     last_strategy_ts = 0.0
@@ -1574,8 +1634,8 @@ canvas{width:100%!important}
     <div class="card-title">Hedge Trigger Monitor</div>
     <div id="hedgeConds" style="margin-top:6px">
       <div class="cond-row unmet" id="hc1"><span class="cond-icon">[ ]</span><div class="cond-text">Market flipped (opp. side now favourite)</div></div>
-      <div class="cond-row unmet" id="hc2"><span class="cond-icon">[ ]</span><div class="cond-text">Opp token >= 65% (profit-lock trigger)</div></div>
-      <div class="cond-row unmet" id="hc3"><span class="cond-icon">[ ]</span><div class="cond-text">Hedge-1 not placed</div></div>
+      <div class="cond-row unmet" id="hc2"><span class="cond-icon">[ ]</span><div class="cond-text">Opp token >= 88% (recovery trigger)</div></div>
+      <div class="cond-row unmet" id="hc3"><span class="cond-icon">[ ]</span><div class="cond-text">Trade 2 not placed</div></div>
     </div>
     <div class="glowline"></div>
     <div class="card-title">Settlement Payoff</div>
@@ -1681,7 +1741,7 @@ async function tick() {
   const mainPlaced=s.window_main_placed,hedgePlaced=s.window_hedge_placed,h2Placed=s.window_hedge2_placed;
   const elapsed=300-(s.window?.seconds_left||300);
   let ph="OBSERVE";
-  if(elapsed<30)ph="OBSERVE";else if(!mainPlaced)ph="SCANNING";else if(!hedgePlaced)ph="BET LIVE";else if(!h2Placed)ph="H1 ON";else ph="HEDGED";
+  if(elapsed<10)ph="OBSERVE";else if(!mainPlaced)ph="SCANNING";else if(!hedgePlaced)ph="TRADE 1";else if(!h2Placed)ph="TRADE 2";else ph="TRADE 3";
   $("hPhase").textContent=ph;
 
   const startCash=s.starting_cash||500,cash=s.cash||0,cashDelta=cash-startCash;
@@ -1727,11 +1787,11 @@ async function tick() {
   if(s.btc_ticks&&s.btc_ticks.length>1)updateBtcChart(s.btc_ticks,ptb);
 
   const sp=$("stratPhase"),sd=$("stratDesc"),ps=$("phaseStrip");
-  if(elapsed<30){sp.className="phase-badge ph-observe";sp.textContent="OBSERVE";sd.textContent="Gathering market data for "+Math.max(0,30-Math.floor(elapsed))+"s more...";ps.style.background="rgba(41,182,246,.05)";ps.style.borderColor="rgba(41,182,246,.2)"}
+  if(elapsed<10){sp.className="phase-badge ph-observe";sp.textContent="OBSERVE";sd.textContent="Gathering market data for "+Math.max(0,10-Math.floor(elapsed))+"s more...";ps.style.background="rgba(41,182,246,.05)";ps.style.borderColor="rgba(41,182,246,.2)"}
   else if(!mainPlaced){sp.className="phase-badge ph-scanning";sp.textContent="SCANNING";sd.textContent="Looking for favourite between "+((s.config?.min_fav_prob||.51)*100).toFixed(0)+"%-"+((s.config?.max_fav_prob||.60)*100).toFixed(0)+"%";ps.style.background="rgba(255,176,32,.05)";ps.style.borderColor="rgba(255,176,32,.2)"}
-  else if(s.window_main_side&&!hedgePlaced){sp.className="phase-badge ph-bet";sp.textContent="BET LIVE";sd.textContent="Main bet: "+(s.window_main_side||"?").toUpperCase()+". Watching for profit-lock hedge (opp >= "+((s.config?.hedge_loser_thresh||.65)*100).toFixed(0)+"%)...";ps.style.background="rgba(0,214,143,.05)";ps.style.borderColor="rgba(0,214,143,.2)"}
-  else if(hedgePlaced&&!h2Placed){sp.className="phase-badge ph-h1";sp.textContent="HEDGE-1 ON";sd.textContent="Hedge-1 placed. Watching for flip-back for Hedge-2...";ps.style.background="rgba(156,122,245,.05)";ps.style.borderColor="rgba(156,122,245,.2)"}
-  else if(h2Placed){sp.className="phase-badge ph-full";sp.textContent="FULLY HEDGED";sd.textContent="All three legs placed. Awaiting window settlement.";ps.style.background="rgba(0,229,255,.05)";ps.style.borderColor="rgba(0,229,255,.2)"}
+  else if(s.window_main_side&&!hedgePlaced){sp.className="phase-badge ph-bet";sp.textContent="TRADE 1 LIVE";sd.textContent="Trade 1: "+(s.window_main_side||"?").toUpperCase()+". Monitoring for reversal (opp >= "+((s.config?.hedge_trigger_min||.88)*100).toFixed(0)+"%)...";ps.style.background="rgba(0,214,143,.05)";ps.style.borderColor="rgba(0,214,143,.2)"}
+  else if(hedgePlaced&&!h2Placed){sp.className="phase-badge ph-h1";sp.textContent="TRADE 2 LIVE";sd.textContent="Recovery hedge placed. Monitoring for second reversal...";ps.style.background="rgba(156,122,245,.05)";ps.style.borderColor="rgba(156,122,245,.2)"}
+  else if(h2Placed){sp.className="phase-badge ph-full";sp.textContent="TRADE 3 LIVE";sd.textContent="All three trades placed. Awaiting settlement.";ps.style.background="rgba(0,229,255,.05)";ps.style.borderColor="rgba(0,229,255,.2)"}
   else{sp.className="phase-badge ph-idle";sp.textContent="NO BET";sd.textContent="No bet this window - odds outside strategy range.";ps.style.background="";ps.style.borderColor=""}
 
   const ob=s.open_positions||[];
@@ -1756,14 +1816,18 @@ async function tick() {
   function setCond(el,met,text){el.querySelector(".cond-icon").textContent=met?"OK":"[ ]";el.querySelector(".cond-text").textContent=text;el.className="cond-row "+(met?"met":"unmet")}
   if(mainSide&&!hedgePlaced){
     const oppP=mainSide==="up"?dn_p:up_p,ourP=mainSide==="up"?up_p:dn_p;
-    setCond($("hc1"),oppP>ourP,"Market flipped - opp "+(mainSide==="up"?"DOWN":"UP")+" now "+oppP.toFixed(4)+" vs "+ourP.toFixed(4));
-    const hlt=s.config?.hedge_loser_thresh||0.65;setCond($("hc2"),oppP>=hlt,"Opp token >= "+(hlt*100).toFixed(0)+"% -> "+oppP.toFixed(4));
-    setCond($("hc3"),false,"Hedge-1 not yet placed");
+    const hMin=s.config?.hedge_trigger_min||0.88,hMax=s.config?.hedge_trigger_max||0.92;
+    setCond($("hc1"),oppP>ourP,"Market flipped - opp "+(mainSide==="up"?"DOWN":"UP")+" @ "+oppP.toFixed(4)+" vs "+ourP.toFixed(4));
+    setCond($("hc2"),oppP>=hMin&&oppP<=hMax,"Opp in "+(hMin*100).toFixed(0)+"-"+(hMax*100).toFixed(0)+"% zone → "+oppP.toFixed(4));
+    setCond($("hc3"),true,"Trade 2 not yet placed");
   }else if(hedgePlaced&&!h2Placed){
     const ourP=mainSide==="up"?up_p:dn_p;
-    setCond($("hc1"),true,"Hedge-1 placed (profit-lock)");setCond($("hc2"),ourP>=0.90,"Orig side "+(mainSide||"").toUpperCase()+" >= 90% -> "+ourP.toFixed(4)+" (H2 trigger)");setCond($("hc3"),false,"Hedge-2 not yet placed");
-  }else if(h2Placed){setCond($("hc1"),true,"Hedge-1 placed");setCond($("hc2"),true,"Hedge-2 placed");setCond($("hc3"),true,"All legs fully hedged")}
-  else{setCond($("hc1"),false,"Market flipped (opp. side now favourite)");setCond($("hc2"),false,"Opp token >= "+((s.config?.hedge_loser_thresh||.65)*100).toFixed(0)+"% (profit-lock)");setCond($("hc3"),false,"Hedge-1 not yet placed")}
+    const hMin=s.config?.hedge_trigger_min||0.88;
+    setCond($("hc1"),true,"Trade 2 placed (recovery hedge)");
+    setCond($("hc2"),ourP>=hMin,"Orig side "+(mainSide||"").toUpperCase()+" @ "+ourP.toFixed(4)+" (T3 trigger ≥"+(hMin*100).toFixed(0)+"%)");
+    setCond($("hc3"),false,"Trade 3 not yet placed");
+  }else if(h2Placed){setCond($("hc1"),true,"Trade 2 placed");setCond($("hc2"),true,"Trade 3 placed");setCond($("hc3"),true,"All 3 trades active")}
+  else{const hMin=s.config?.hedge_trigger_min||0.88;setCond($("hc1"),false,"Market flipped (opp. side now favourite)");setCond($("hc2"),false,"Opp token ≥ "+(hMin*100).toFixed(0)+"% (recovery trigger)");setCond($("hc3"),false,"Trade 2 not yet placed")}
 
   const ops=s.open_positions||[];
   let upSh=0,dnSh=0,totCost=0;
@@ -1873,17 +1937,21 @@ def snapshot() -> Dict[str, Any]:
                 hedge2_side=h2b.side  if h2b else "",
             )
         elif main_bets:
-            # Show projected breakeven if we were to hedge now at current market price
+            # Show projected recovery hedge if we were to hedge now at current market price
             mb = main_bets[0]
             opp_q = win.down_quote if mb.side == "up" else win.up_quote
             hedge_price = opp_q.buy or opp_q.mid
             if hedge_price > 0:
-                proj_stake = calc_breakeven_stake(mb.stake, hedge_price)
+                loss_to_cover = mb.stake + mb.fee_paid
+                calc = calc_recovery_hedge(loss_to_cover, DESIRED_NET_PROFIT, hedge_price)
+                proj_stake = calc.get("stake", 0.01) if calc.get("viable") else 0.01
                 be_data = breakeven_analysis(
                     main_stake=mb.stake, main_price=mb.price, main_side=mb.side,
                     hedge_stake=max(proj_stake, 0.01), hedge_price=hedge_price,
                 )
-                be_data["projected"] = True   # flag: hedge not placed yet
+                be_data["projected"] = True
+                if calc.get("viable"):
+                    be_data["recovery_calc"] = calc
 
     raw = {
         "cash":            cash,
@@ -1906,12 +1974,20 @@ def snapshot() -> Dict[str, Any]:
             "trades": session_trades,
             "wins":   session_wins,
             "losses": session_losses,
+            "consecutive_losses": consecutive_losses,
+            "stopped": session_stopped,
         },
         "config": {
             "bet_size":           BET_SIZE,
             "min_fav_prob":       MIN_FAVOURITE_PROB,
             "max_fav_prob":       MAX_FAVOURITE_PROB,
-            "hedge_loser_thresh": HEDGE_LOSER_THRESH,
+            "hedge_trigger_min":  HEDGE_TRIGGER_MIN,
+            "hedge_trigger_max":  HEDGE_TRIGGER_MAX,
+            "desired_net_profit": DESIRED_NET_PROFIT,
+            "max_total_exposure": MAX_TOTAL_EXPOSURE,
+            "max_hedge_count":    MAX_HEDGE_COUNT,
+            "max_session_losses": MAX_SESSION_LOSSES,
+            "stop_loss_pct":      STOP_LOSS_PCT,
             "observe_seconds":    OBSERVE_SECONDS,
             "fee_rate":           FEE_RATE,
         },
@@ -1964,7 +2040,7 @@ def main() -> None:
         f"BTC 5M Paper Trader | Cash=${STARTING_CASH:.0f} | "
         f"Bet=${BET_SIZE:.0f} | "
         f"Entry={MIN_FAVOURITE_PROB*100:.0f}%-{MAX_FAVOURITE_PROB*100:.0f}% | "
-        f"HedgeThresh={HEDGE_LOSER_THRESH*100:.0f}% | Fee={FEE_RATE*100:.1f}%"
+        f"HedgeTrigger={HEDGE_TRIGGER_MIN*100:.0f}%-{HEDGE_TRIGGER_MAX*100:.0f}% | Fee={FEE_RATE*100:.1f}%"
     )
     start_dashboard()
     trading_loop()
